@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Relatable CRM Integration for Elementor Pro
  * Description: Integrates Elementor Pro Forms with Relatable CRM to automatically create or update contacts upon form submission.
- * Version: 1.0.1
+ * Version: 1.0.2
  * Tested up to: 7.0.2
  * Requires PHP: 7.4
  * Author: Potomac Technologies, LLC

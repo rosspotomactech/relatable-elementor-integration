@@ -9,6 +9,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class Relatable_Elementor_Form_Action extends \ElementorPro\Modules\Forms\Classes\Action_Base {
 
+	// Email hash => Relatable person ID for contacts this site has created or found
+	const PERSON_IDS_OPTION = 'relatable_person_ids';
+
 	private $api_base_url = 'https://api.relatable.one/api/v1';
 
 	public function get_name() {
@@ -120,7 +123,7 @@ class Relatable_Elementor_Form_Action extends \ElementorPro\Modules\Forms\Classe
 		$location   = $get_field_val( 'relatable_location_field' );
 		$company    = $get_field_val( 'relatable_company_field' );
 
-		// 1. Search for existing person by email
+		// 1. Find the existing person by email
 		$existing_person_id = $this->find_person_id_by_email( $email, $api_key );
 
 		// 2. Prepare Payload matching Relatable schema
@@ -154,30 +157,39 @@ class Relatable_Elementor_Form_Action extends \ElementorPro\Modules\Forms\Classe
 			];
 		}
 
-		// 3. Determine endpoint and HTTP method based on upsert status
+		// 3. Update the existing contact: PUT /people/{id}/api_update
+		$response = null;
 		if ( $existing_person_id ) {
-			// Update existing contact endpoint: PUT /people/{id}/api_update
-			$endpoint = "{$this->api_base_url}/people/" . rawurlencode( $existing_person_id ) . '/api_update';
-			$method   = 'PUT';
-		} else {
-			// Create new contact endpoint: POST /people
-			$endpoint = "{$this->api_base_url}/people";
-			$method   = 'POST';
+			$response = $this->api_request( 'PUT', '/people/' . rawurlencode( $existing_person_id ) . '/api_update', $api_key, $payload );
+
+			// The contact was deleted in Relatable since it was last seen: create it again
+			if ( ! is_wp_error( $response ) && 404 === $response['code'] ) {
+				$this->forget_person_id( $email );
+				$existing_person_id = false;
+			} elseif ( ! is_wp_error( $response ) && $this->is_success( $response['code'] ) ) {
+				$this->remember_person_id( $email, $existing_person_id );
+			}
 		}
 
-		// 4. Send Remote API request
-		$response = wp_remote_request(
-			$endpoint,
-			[
-				'method'  => $method,
-				'headers' => [
-					'Api-Key'      => $api_key,
-					'Content-Type' => 'application/json',
-				],
-				'body'    => wp_json_encode( $payload ),
-				'timeout' => 15,
-			]
-		);
+		// 4. Otherwise create a new contact: POST /people
+		if ( ! $existing_person_id ) {
+			$response = $this->api_request( 'POST', '/people', $api_key, $payload );
+
+			if ( ! is_wp_error( $response ) && $this->is_success( $response['code'] ) ) {
+				$person    = isset( $response['body']['person'] ) ? $response['body']['person'] : $response['body'];
+				$person_id = is_array( $person ) && ! empty( $person['id'] ) && is_scalar( $person['id'] ) ? (string) $person['id'] : '';
+
+				if ( '' !== $person_id ) {
+					$this->remember_person_id( $email, $person_id );
+
+					// Relatable drops the email from a create when the address is already in use,
+					// so attach it with an update.
+					if ( ! $this->person_has_email( $person, $email ) ) {
+						$response = $this->api_request( 'PUT', '/people/' . rawurlencode( $person_id ) . '/api_update', $api_key, $payload );
+					}
+				}
+			}
+		}
 
 		// 5. Surface failures to editors and the error log so lost leads are visible
 		if ( is_wp_error( $response ) ) {
@@ -185,67 +197,141 @@ class Relatable_Elementor_Form_Action extends \ElementorPro\Modules\Forms\Classe
 			return;
 		}
 
-		$status_code = (int) wp_remote_retrieve_response_code( $response );
-		if ( $status_code < 200 || $status_code >= 300 ) {
-			$body    = json_decode( wp_remote_retrieve_body( $response ), true );
-			$detail  = is_array( $body ) && ! empty( $body['message'] ) ? sanitize_text_field( $body['message'] ) : '';
-			$this->report_failure( $ajax_handler, sprintf( 'HTTP %d%s', $status_code, $detail ? ': ' . $detail : '' ) );
+		if ( ! $this->is_success( $response['code'] ) ) {
+			$body   = $response['body'];
+			$detail = is_array( $body ) && ! empty( $body['message'] ) ? sanitize_text_field( $body['message'] ) : '';
+			if ( '' === $detail && 422 === $response['code'] && ! $existing_person_id ) {
+				// Relatable rejects a create when another contact already has the same name
+				$detail = 'a contact with this name may already exist in Relatable';
+			}
+			$this->report_failure( $ajax_handler, sprintf( 'HTTP %d%s', $response['code'], $detail ? ': ' . $detail : '' ) );
 		}
 	}
 
 	/**
-	 * Log a failed API call and show it to logged-in editors in the form response.
+	 * Log a failed API call. Only logged-in editors also see it in the form response:
+	 * add_admin_error_message() marks the whole submission as failed, so for visitors it
+	 * would replace the success message and skip the redirect even though the other
+	 * actions (e.g., the notification email) succeeded.
 	 */
 	private function report_failure( $ajax_handler, $detail ) {
 		error_log( 'Relatable CRM Integration: contact sync failed. ' . $detail );
-		$ajax_handler->add_admin_error_message( 'Relatable CRM API Error: ' . $detail );
+		if ( current_user_can( 'edit_posts' ) ) {
+			$ajax_handler->add_admin_error_message( 'Relatable CRM API Error: ' . $detail );
+		}
 	}
 
 	/**
-	 * Query Relatable API to check if a person exists by email
+	 * Send a request to the Relatable API.
+	 *
+	 * @return array|WP_Error [ 'code' => int, 'body' => decoded JSON or null ]
+	 */
+	private function api_request( $method, $path, $api_key, $payload = null ) {
+		$args = [
+			'method'  => $method,
+			'headers' => [
+				'Api-Key'      => $api_key,
+				'Content-Type' => 'application/json',
+			],
+			'timeout' => 15,
+		];
+		if ( null !== $payload ) {
+			$args['body'] = wp_json_encode( $payload );
+		}
+
+		$response = wp_remote_request( $this->api_base_url . $path, $args );
+		if ( is_wp_error( $response ) ) {
+			return $response;
+		}
+
+		return [
+			'code' => (int) wp_remote_retrieve_response_code( $response ),
+			'body' => json_decode( wp_remote_retrieve_body( $response ), true ),
+		];
+	}
+
+	private function is_success( $code ) {
+		return $code >= 200 && $code < 300;
+	}
+
+	private function person_has_email( $person, $email ) {
+		if ( ! is_array( $person ) || empty( $person['email_addresses'] ) || ! is_array( $person['email_addresses'] ) ) {
+			return false;
+		}
+		foreach ( $person['email_addresses'] as $email_entry ) {
+			if ( isset( $email_entry['value'] ) && strtolower( trim( $email_entry['value'] ) ) === strtolower( trim( $email ) ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Find the Relatable contact for an email address.
+	 *
+	 * Relatable's search does not return contacts created through the API (they have
+	 * the "ghost" status), so contacts this plugin creates are remembered locally by a
+	 * hash of the email address. Other contacts are found with the search, and each
+	 * match is confirmed against the contact's full record, because search results
+	 * do not include email addresses.
 	 */
 	private function find_person_id_by_email( $email, $api_key ) {
-		// add_query_arg() does not encode new values, so encode explicitly (e.g., "+" in an address)
-		$url = add_query_arg(
-			[ 'query' => rawurlencode( $email ) ],
-			"{$this->api_base_url}/people"
-		);
+		$known = get_option( self::PERSON_IDS_OPTION, [] );
+		$key   = $this->email_key( $email );
+		if ( is_array( $known ) && ! empty( $known[ $key ] ) ) {
+			return (string) $known[ $key ];
+		}
 
-		$response = wp_remote_get(
-			$url,
-			[
-				'headers' => [
-					'Api-Key'      => $api_key,
-					'Content-Type' => 'application/json',
-				],
-				'timeout' => 15,
-			]
-		);
-
-		if ( is_wp_error( $response ) || 200 !== (int) wp_remote_retrieve_response_code( $response ) ) {
+		// Encode explicitly so addresses containing "+" match
+		$response = $this->api_request( 'GET', '/people?query=' . rawurlencode( $email ) . '&per_page=10', $api_key );
+		if ( is_wp_error( $response ) || 200 !== $response['code'] || ! is_array( $response['body'] ) ) {
 			return false;
 		}
 
-		$body = wp_remote_retrieve_body( $response );
-		$data = json_decode( $body, true );
+		$data   = $response['body'];
+		$people = isset( $data['people'] ) ? $data['people'] : ( isset( $data[0] ) ? $data : [] );
 
-		if ( ! empty( $data ) && is_array( $data ) ) {
-			$people = isset( $data['people'] ) ? $data['people'] : ( isset( $data[0] ) ? $data : [] );
-
-			foreach ( $people as $person ) {
-				if ( ! empty( $person['email_addresses'] ) && is_array( $person['email_addresses'] ) ) {
-					foreach ( $person['email_addresses'] as $email_entry ) {
-						if ( isset( $email_entry['value'] ) && strtolower( trim( $email_entry['value'] ) ) === strtolower( trim( $email ) ) ) {
-							if ( ! empty( $person['id'] ) && is_scalar( $person['id'] ) ) {
-								return (string) $person['id'];
-							}
-						}
-					}
-				}
+		foreach ( array_slice( $people, 0, 5 ) as $candidate ) {
+			if ( empty( $candidate['id'] ) || ! is_scalar( $candidate['id'] ) ) {
+				continue;
+			}
+			$detail = $this->api_request( 'GET', '/person?id=' . rawurlencode( (string) $candidate['id'] ), $api_key );
+			if ( is_wp_error( $detail ) || 200 !== $detail['code'] || ! is_array( $detail['body'] ) ) {
+				continue;
+			}
+			$person = isset( $detail['body']['person'] ) ? $detail['body']['person'] : $detail['body'];
+			if ( $this->person_has_email( $person, $email ) ) {
+				return (string) $candidate['id'];
 			}
 		}
 
 		return false;
+	}
+
+	private function email_key( $email ) {
+		return hash( 'sha256', strtolower( trim( $email ) ) );
+	}
+
+	private function remember_person_id( $email, $person_id ) {
+		$known = get_option( self::PERSON_IDS_OPTION, [] );
+		if ( ! is_array( $known ) ) {
+			$known = [];
+		}
+		$key = $this->email_key( $email );
+		if ( isset( $known[ $key ] ) && (string) $known[ $key ] === (string) $person_id ) {
+			return;
+		}
+		$known[ $key ] = (string) $person_id;
+		update_option( self::PERSON_IDS_OPTION, $known, false );
+	}
+
+	private function forget_person_id( $email ) {
+		$known = get_option( self::PERSON_IDS_OPTION, [] );
+		$key   = $this->email_key( $email );
+		if ( is_array( $known ) && isset( $known[ $key ] ) ) {
+			unset( $known[ $key ] );
+			update_option( self::PERSON_IDS_OPTION, $known, false );
+		}
 	}
 
 	public function on_export( $element ) {
