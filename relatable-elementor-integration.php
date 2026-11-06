@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Relatable CRM Integration for Elementor Pro
  * Description: Integrates Elementor Pro Forms with Relatable CRM to automatically create or update contacts upon form submission.
- * Version: 1.0.2
+ * Version: 1.0.3
  * Tested up to: 7.0.2
  * Requires PHP: 7.4
  * Author: Potomac Technologies, LLC
@@ -22,8 +22,8 @@ $puc_file = __DIR__ . '/plugin-update-checker/plugin-update-checker.php';
 if ( file_exists( $puc_file ) ) {
 	require_once $puc_file;
 
-	// Use the v5 PucFactory to build the GitHub update checker
-	$relatableUpdateChecker = \YahnisElsts\PluginUpdateChecker\v5\PucFactory::buildUpdateChecker(
+	// Use the v6 PucFactory to build the GitHub update checker
+	$relatableUpdateChecker = \YahnisElsts\PluginUpdateChecker\v6\PucFactory::buildUpdateChecker(
 		'https://github.com/rosspotomactech/relatable-elementor-integration/',
 		__FILE__,
 		'relatable-elementor-integration'

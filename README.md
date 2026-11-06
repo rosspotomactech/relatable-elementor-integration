@@ -89,6 +89,9 @@ API failures are written to the PHP error log. When the person submitting the fo
 
 ## 📝 Changelog
 
+### 1.0.3
+* Update: bundled Plugin Update Checker library upgraded from 5.7 to 6.0 (includes a Parsedown security update). No change to plugin behavior.
+
 ### 1.0.2
 * A Relatable API error no longer fails the visitor's form submission. Visitors see the success message and are redirected; the error is logged and shown only to logged-in editors.
 * Existing contacts are now found and updated. The lookup previously never matched, because the API's search results do not include email addresses and do not return contacts created through the API. Each submission therefore created a contact again, which Relatable rejected (HTTP 422) or answered by detaching the email address from the existing contact.
