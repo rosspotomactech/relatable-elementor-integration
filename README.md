@@ -89,6 +89,11 @@ API failures are written to the PHP error log. When the person submitting the fo
 
 ## 📝 Changelog
 
+### 1.0.4
+* Security: add `uninstall.php` to remove the stored API key and contact lookup cache on plugin deletion, and sanitize the API key header value.
+* Fix: cap the `relatable_person_ids` option at 5,000 entries to prevent unbounded `wp_options` growth.
+* Fix: route missing API key and invalid email errors through `report_failure()` so visitor submissions are not disrupted, safely handle array form field values and non-string API error messages, guard `wp_json_encode()` failures, and load Plugin Update Checker only in admin, cron, and WP-CLI contexts.
+
 ### 1.0.3
 * Update: bundled Plugin Update Checker library upgraded from 5.7 to 6.0 (includes a Parsedown security update). No change to plugin behavior.
 

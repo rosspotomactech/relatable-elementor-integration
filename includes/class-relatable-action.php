@@ -11,6 +11,7 @@ class Relatable_Elementor_Form_Action extends \ElementorPro\Modules\Forms\Classe
 
 	// Email hash => Relatable person ID for contacts this site has created or found
 	const PERSON_IDS_OPTION = 'relatable_person_ids';
+	const MAX_KNOWN_PERSONS = 5000;
 
 	private $api_base_url = 'https://api.relatable.one/api/v1';
 
@@ -96,7 +97,7 @@ class Relatable_Elementor_Form_Action extends \ElementorPro\Modules\Forms\Classe
 		$api_key  = Relatable_Elementor_Integration::get_api_key();
 
 		if ( empty( $api_key ) ) {
-			$ajax_handler->add_admin_error_message( esc_html__( 'Relatable CRM: API key is not configured.', 'relatable-elementor' ) );
+			$this->report_failure( $ajax_handler, __( 'API key is not configured.', 'relatable-elementor' ) );
 			return;
 		}
 
@@ -108,12 +109,17 @@ class Relatable_Elementor_Form_Action extends \ElementorPro\Modules\Forms\Classe
 				return '';
 			}
 			$field_id = $settings[ $setting_key ];
-			return isset( $fields[ $field_id ]['value'] ) ? sanitize_text_field( $fields[ $field_id ]['value'] ) : '';
+			if ( ! isset( $fields[ $field_id ]['value'] ) ) {
+				return '';
+			}
+			$raw = $fields[ $field_id ]['value'];
+			$str = is_array( $raw ) ? implode( ', ', array_map( 'strval', $raw ) ) : (string) $raw;
+			return sanitize_text_field( $str );
 		};
 
 		$email = sanitize_email( $get_field_val( 'relatable_email_field' ) );
 		if ( empty( $email ) || ! is_email( $email ) ) {
-			$ajax_handler->add_admin_error_message( esc_html__( 'Relatable CRM: a valid email address is required.', 'relatable-elementor' ) );
+			$this->report_failure( $ajax_handler, __( 'a valid email address is required.', 'relatable-elementor' ) );
 			return;
 		}
 
@@ -199,7 +205,7 @@ class Relatable_Elementor_Form_Action extends \ElementorPro\Modules\Forms\Classe
 
 		if ( ! $this->is_success( $response['code'] ) ) {
 			$body   = $response['body'];
-			$detail = is_array( $body ) && ! empty( $body['message'] ) ? sanitize_text_field( $body['message'] ) : '';
+			$detail = is_array( $body ) && ! empty( $body['message'] ) && is_string( $body['message'] ) ? sanitize_text_field( $body['message'] ) : '';
 			if ( '' === $detail && 422 === $response['code'] && ! $existing_person_id ) {
 				// Relatable rejects a create when another contact already has the same name
 				$detail = 'a contact with this name may already exist in Relatable';
@@ -230,13 +236,17 @@ class Relatable_Elementor_Form_Action extends \ElementorPro\Modules\Forms\Classe
 		$args = [
 			'method'  => $method,
 			'headers' => [
-				'Api-Key'      => $api_key,
+				'Api-Key'      => trim( sanitize_text_field( (string) $api_key ) ),
 				'Content-Type' => 'application/json',
 			],
 			'timeout' => 15,
 		];
 		if ( null !== $payload ) {
-			$args['body'] = wp_json_encode( $payload );
+			$json = wp_json_encode( $payload );
+			if ( false === $json ) {
+				return new \WP_Error( 'json_encode_error', __( 'Failed to encode Relatable API payload.', 'relatable-elementor' ) );
+			}
+			$args['body'] = $json;
 		}
 
 		$response = wp_remote_request( $this->api_base_url . $path, $args );
@@ -321,7 +331,11 @@ class Relatable_Elementor_Form_Action extends \ElementorPro\Modules\Forms\Classe
 		if ( isset( $known[ $key ] ) && (string) $known[ $key ] === (string) $person_id ) {
 			return;
 		}
+		unset( $known[ $key ] );
 		$known[ $key ] = (string) $person_id;
+		if ( count( $known ) > self::MAX_KNOWN_PERSONS ) {
+			$known = array_slice( $known, -self::MAX_KNOWN_PERSONS, null, true );
+		}
 		update_option( self::PERSON_IDS_OPTION, $known, false );
 	}
 
